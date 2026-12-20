@@ -59,6 +59,7 @@ li small{display:block;color:var(--dim);font-size:14px}
   <div id="dist">--</div>
   <div id="street">Kies een bestemming</div>
   <div id="meta"><span id="eta">aankomst --:--</span><span id="remain"></span><span id="gps">GPS: wachten</span></div>
+  <div id="mapinfo" style="grid-column:1/-1;color:var(--dim);font-size:14px"></div>
 </section>
 
 <label for="q">Bestemming</label>
@@ -75,26 +76,29 @@ li small{display:block;color:var(--dim);font-size:14px}
 <ul id="recent"></ul>
 
 <p class="note"><b>Lukt verbinden niet?</b> iPhone Instellingen &gt; Bluetooth &gt; E34 Display &gt; (i) &gt; Vergeet dit apparaat. Daarna hier opnieuw Verbind display en Koppel.</p>
-<p class="note">Laat deze pagina open tijdens het rijden; het scherm blijft aan. Routes en adressen: OpenStreetMap (OSRM, Photon).</p>
+<p class="note">Laat deze pagina open tijdens het rijden; het scherm blijft aan. Routes, adressen en kaart: &copy; OpenStreetMap-bijdragers (OSRM, Photon, Overpass). Tik midden op de navigatie van het display om tussen kaart en pijl te wisselen.</p>
 
 <script>
 {
 const NAV_SERVICE = 'e34d0001-7a1b-4c2e-9f00-5e3400000001';
 const NAV_CHAR = 'e34d0002-7a1b-4c2e-9f00-5e3400000001';
+const MAP_CHAR = 'e34d0003-7a1b-4c2e-9f00-5e3400000001';
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+const M_LAT = 110574, M_LON = 111320;   // moet gelijk zijn aan de firmware
 // Zelfde volgorde als enum Maneuver in de firmware
 const M = {NONE:0, STRAIGHT:1, LEFT:2, RIGHT:3, SLIGHT_LEFT:4, SLIGHT_RIGHT:5, SHARP_LEFT:6, SHARP_RIGHT:7,
            UTURN:8, ROUNDABOUT:9, EXIT_LEFT:10, EXIT_RIGHT:11, ARRIVE:12};
 
 const $ = id => document.getElementById(id);
 const log = t => { $('log').textContent = t; };
-let chr = null, pos = null, dest = null, route = null, nav = null, lastSent = '', wake = null;
+let chr = null, mapChr = null, pos = null, dest = null, route = null, nav = null, lastSent = '', wake = null;
 
 // ------------------------------------------------ Bluetooth
 async function connect() {
   if (!navigator.bluetooth) { log('Deze browser kan geen Bluetooth. Open de pagina in Bluefy.'); return; }
   try {
     const dev = await navigator.bluetooth.requestDevice({filters: [{services: [NAV_SERVICE]}]});
-    dev.addEventListener('gattserverdisconnected', () => { chr = null; setConn(false); });
+    dev.addEventListener('gattserverdisconnected', () => { chr = null; mapChr = null; mapQueue = []; setConn(false); });
     log('Verbinden met ' + (dev.name || 'display') + '…');
     const srv = await dev.gatt.connect();
     let svc = null;
@@ -104,6 +108,8 @@ async function connect() {
       catch (e) { if (i === 4) throw e; await new Promise(r => setTimeout(r, 1500)); }
     }
     chr = await svc.getCharacteristic(NAV_CHAR);
+    try { mapChr = await svc.getCharacteristic(MAP_CHAR); } catch { mapChr = null; log('Display heeft nog geen kaartfunctie.'); }
+    mapOrigin = null;
     setConn(true);
     lastSent = '';
     log('Display verbonden.');
@@ -114,20 +120,28 @@ function setConn(ok) {
   $('conn').classList.toggle('ok', ok);
   $('btnConnect').textContent = ok ? 'Opnieuw verbinden' : 'Verbind display';
 }
-let sending = false, pending = null;
-async function send(msg) {
-  if (!chr) return;
-  pending = msg;
-  if (sending) return;
-  sending = true;
-  while (pending) {
-    const m = pending; pending = null;
+let pumping = false, navPending = null, mapQueue = [];
+function send(msg) { navPending = msg; pump(); }
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  let fails = 0;
+  while (chr && (navPending || mapQueue.length)) {
+    const isNav = !!navPending;
+    const c = isNav ? chr : mapChr;
+    const data = isNav ? new TextEncoder().encode(navPending) : mapQueue[0];
+    if (isNav) navPending = null;
     try {
-      const data = new TextEncoder().encode(m);
-      if (chr.writeValueWithoutResponse) await chr.writeValueWithoutResponse(data); else await chr.writeValue(data);
-    } catch (e) { log('Versturen mislukt: ' + e.message); }
+      if (!c) { mapQueue = []; break; }
+      if (c.writeValueWithoutResponse) await c.writeValueWithoutResponse(data); else await c.writeValue(data);
+      if (!isNav) mapQueue.shift();
+      fails = 0;
+    } catch (e) {
+      if (++fails > 8) { log('Versturen mislukt: ' + e.message); if (!isNav) mapQueue = []; fails = 0; }
+      await new Promise(r => setTimeout(r, 60));
+    }
   }
-  sending = false;
+  pumping = false;
 }
 
 // ------------------------------------------------ geometrie
@@ -146,6 +160,138 @@ function proj(p, a, b) {
   t = Math.max(0, Math.min(1, t));
   const x = ax + t * dx, y = ay + t * dy;
   return {d: Math.hypot(x, y), t};
+}
+
+// ------------------------------------------------ kaart (OpenStreetMap via Overpass)
+let mapOrigin = null, mapId = 0, mapLoading = false, lastMapTry = 0, osmCache = null;
+const KIND = {motorway: 7, trunk: 7, primary: 6, secondary: 5, tertiary: 5, unclassified: 4, residential: 4,
+  living_street: 4, road: 4, service: 3, motorway_link: 8, trunk_link: 8, primary_link: 8, secondary_link: 8, tertiary_link: 8};
+function bearing(a, b) { // [lon,lat] -> graden vanaf noord
+  const y = Math.sin(rad(b[0] - a[0])) * Math.cos(rad(b[1])),
+        x = Math.cos(rad(a[1])) * Math.sin(rad(b[1])) - Math.sin(rad(a[1])) * Math.cos(rad(b[1])) * Math.cos(rad(b[0] - a[0]));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+function headingNow() {
+  if (pos && pos.heading != null && pos.heading >= 0 && pos.kmh > 5) return pos.heading;
+  if (nav && nav.seg < nav.c.length - 1) return bearing(nav.c[nav.seg], nav.c[nav.seg + 1]);
+  return -1;
+}
+function simplify(pts, tol) { // Douglas-Peucker op [[x,y]]
+  if (pts.length < 3) return pts;
+  const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    let md = 0, mi = -1;
+    const [ax, ay] = pts[a], [bx, by] = pts[b], dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1;
+    for (let i = a + 1; i < b; i++) { const d = Math.abs(dy * (pts[i][0] - ax) - dx * (pts[i][1] - ay)) / L; if (d > md) { md = d; mi = i; } }
+    if (md > tol) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+function encodeMap(center, elements, routeCoords, lim) {
+  const kx = M_LON * Math.cos(rad(center.lat)), ky = M_LAT;
+  const loc = (lon, lat) => [Math.round((lon - center.lon) * kx), Math.round((lat - center.lat) * ky)];
+  const out = [];
+  const uv = v => { while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v >>>= 7; } out.push(v); };
+  const zz = v => uv(v < 0 ? -v * 2 - 1 : v * 2);
+  const put = (kind, pts) => {
+    if (pts.length < 2 || pts.length > 4000) return;
+    out.push(kind); uv(pts.length);
+    let px = 0, py = 0;
+    for (const [x, y] of pts) { zz(x - px); zz(y - py); px = x; py = y; }
+  };
+  const inside = p => Math.abs(p[0]) <= lim && Math.abs(p[1]) <= lim;
+  // lijnen opknippen tot het stuk binnen het kaartgebied (met één punt erbuiten aan elke kant)
+  const runs = pts => {
+    const res = []; let cur = [];
+    for (let i = 0; i < pts.length; i++) {
+      const inn = inside(pts[i]) || (i > 0 && inside(pts[i - 1])) || (i < pts.length - 1 && inside(pts[i + 1]));
+      if (inn) cur.push(pts[i].map(v => Math.max(-32000, Math.min(32000, v)))); else if (cur.length) { res.push(cur); cur = []; }
+    }
+    if (cur.length) res.push(cur);
+    return res;
+  };
+  const area = pts => { let a = 0; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) a += (pts[j][0] + pts[i][0]) * (pts[j][1] - pts[i][1]); return Math.abs(a / 2); };
+  const polys = [], lines = [];
+  for (const el of elements) {
+    if (!el.geometry || !el.tags) continue;
+    let pts = el.geometry.map(g => loc(g.lon, g.lat));
+    if (el.tags.building) {
+      if (pts.length > 1 && pts[0][0] === pts.at(-1)[0] && pts[0][1] === pts.at(-1)[1]) pts.pop();
+      if (pts.length < 3 || area(pts) < 15 || !pts.some(inside)) continue;
+      polys.push([2, simplify(pts, 0.8)]);
+    } else if (el.tags.natural === 'water' || el.tags.waterway === 'riverbank') {
+      if (pts.length >= 3) polys.push([1, simplify(pts, 2)]);
+    } else if (el.tags.highway && KIND[el.tags.highway]) {
+      for (const r of runs(pts)) lines.push([KIND[el.tags.highway], simplify(r, 1.5)]);
+    }
+  }
+  for (const [k, p] of polys) if (p.length >= 3) put(k, p);
+  for (const [k, p] of lines) put(k, p);
+  if (routeCoords) for (const r of runs(routeCoords.map(c => loc(c[0], c[1])))) put(9, simplify(r, 1));
+  return new Uint8Array(out);
+}
+function queueMap(center, blob) {
+  mapId = (mapId + 1) & 0xffff;
+  const chunks = [];
+  const begin = new DataView(new ArrayBuffer(15));
+  begin.setUint8(0, 1); begin.setUint16(1, mapId, true);
+  begin.setInt32(3, Math.round(center.lat * 1e6), true); begin.setInt32(7, Math.round(center.lon * 1e6), true);
+  begin.setUint32(11, blob.length, true);
+  chunks.push(new Uint8Array(begin.buffer));
+  const PAY = 173;
+  for (let off = 0; off < blob.length; off += PAY) {
+    const part = blob.subarray(off, off + PAY), pk = new Uint8Array(7 + part.length), dv = new DataView(pk.buffer);
+    dv.setUint8(0, 2); dv.setUint16(1, mapId, true); dv.setUint32(3, off, true); pk.set(part, 7);
+    chunks.push(pk);
+  }
+  chunks.push(new Uint8Array([3, mapId & 0xff, mapId >> 8]));
+  mapQueue = chunks;   // oudere, nog niet verstuurde kaart vervalt
+  pump();
+}
+function bboxStr(c, r) {
+  const dLat = r / M_LAT, dLon = r / (M_LON * Math.cos(rad(c.lat)));
+  return `${(c.lat - dLat).toFixed(6)},${(c.lon - dLon).toFixed(6)},${(c.lat + dLat).toFixed(6)},${(c.lon + dLon).toFixed(6)}`;
+}
+async function loadMap() {
+  if (!mapChr || !pos || mapLoading) return;
+  mapLoading = true; lastMapTry = Date.now();
+  const fast = pos.kmh > 80;
+  const r = fast ? 1400 : 500, rb = fast ? 0 : 320;
+  const h = headingNow();
+  let center = {lat: pos.lat, lon: pos.lon};
+  if (h >= 0) { const ahead = r * 0.35; center = {lat: pos.lat + Math.cos(rad(h)) * ahead / M_LAT, lon: pos.lon + Math.sin(rad(h)) * ahead / (M_LON * Math.cos(rad(pos.lat)))}; }
+  const roads = fast ? 'motorway|trunk|primary|secondary|motorway_link|trunk_link|primary_link'
+                     : 'motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|road|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link';
+  const q = `[out:json][timeout:20];(way["highway"~"^(${roads})$"](${bboxStr(center, r)});` +
+            (rb ? `way["building"](${bboxStr(center, rb)});` : '') +
+            `way["natural"="water"](${bboxStr(center, r)}););out geom qt;`;
+  for (const url of OVERPASS) {
+    try {
+      const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 25000);
+      const res = await fetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(q), headers: {'Content-Type': 'application/x-www-form-urlencoded'}, signal: ctl.signal});
+      if (!res.ok) { clearTimeout(tm); throw new Error('HTTP ' + res.status); }
+      const j = await res.json();
+      clearTimeout(tm);
+      if (!j.elements) throw new Error('lege kaart');
+      osmCache = {center, r, elements: j.elements};
+      sendMapFromCache();
+      mapOrigin = {lat: center.lat, lon: center.lon, r};
+      break;
+    } catch (e) { log('Kaart ophalen mislukt (' + e.message + '), probeer opnieuw…'); }
+  }
+  mapLoading = false;
+}
+function sendMapFromCache() {
+  if (!osmCache) return;
+  const blob = encodeMap(osmCache.center, osmCache.elements, nav ? nav.c : null, osmCache.r * 1.25);
+  queueMap(osmCache.center, blob);
+  $('mapinfo').textContent = `kaart: ${osmCache.elements.length} objecten, ${(blob.length / 1024).toFixed(1)} kB`;
+}
+function maybeLoadMap() {
+  if (!nav || !pos || !mapChr || mapLoading || Date.now() - lastMapTry < 6000) return;
+  if (!mapOrigin || hav([pos.lon, pos.lat], [mapOrigin.lon, mapOrigin.lat]) > mapOrigin.r * 0.5) loadMap();
 }
 
 // ------------------------------------------------ opmaak
@@ -268,6 +414,7 @@ async function getRoute() {
     });
     nav = {c, cum, steps, at, total: cum[cum.length - 1], seg: 0, off: 0, arrivedAt: 0};
     log(`Route: ${fmtDist(nav.total)}, ${Math.round(route.duration / 60)} min.`);
+    if (osmCache && mapOrigin) sendMapFromCache(); else { mapOrigin = null; lastMapTry = 0; }
     return true;
   } catch (e) { log('Route mislukt: ' + e.message); return false; }
 }
@@ -280,7 +427,7 @@ async function start() {
   update(true);
 }
 function stop() {
-  nav = null; route = null;
+  nav = null; route = null; mapOrigin = null; osmCache = null; mapQueue = [];
   $('btnStop').hidden = true; $('btnStart').hidden = !dest;
   $('dist').textContent = '--'; $('street').textContent = dest ? 'Klaar om te starten' : 'Kies een bestemming';
   $('eta').textContent = 'aankomst --:--'; $('remain').textContent = ''; drawArrow(M.NONE);
@@ -334,17 +481,20 @@ function update(force) {
   drawArrow(m, exit);
 
   const msg = `m=${m}\nx=${exit}\nd=${distTxt}\ns=${street}\ne=${fmtTime(eta)}\nr=${fmtDist(remain)}`;
-  if (force || msg !== lastSent) { lastSent = msg; send(msg + `\ng=${pos.lat.toFixed(6)},${pos.lon.toFixed(6)},${Math.round(pos.heading || 0)},${Math.round(pos.kmh)}`); }
+  lastSent = msg;
+  send(msg + '\n' + gpsLine());
+  maybeLoadMap();
 }
 
 // ------------------------------------------------ GPS
+function gpsLine() { return `g=${pos.lat.toFixed(6)},${pos.lon.toFixed(6)},${Math.round(headingNow())},${Math.round(pos.kmh)}`; }
 function startGps() {
   if (!navigator.geolocation) { $('gps').textContent = 'GPS: niet beschikbaar'; return; }
   navigator.geolocation.watchPosition(p => {
     pos = {lat: p.coords.latitude, lon: p.coords.longitude, heading: p.coords.heading, kmh: (p.coords.speed || 0) * 3.6, acc: p.coords.accuracy};
     $('gps').textContent = `GPS: ±${Math.round(pos.acc)} m`;
     if (nav) update(false);
-    else send(`g=${pos.lat.toFixed(6)},${pos.lon.toFixed(6)},${Math.round(pos.heading || 0)},${Math.round(pos.kmh)}`);
+    else send(gpsLine());
   }, e => { $('gps').textContent = 'GPS: ' + (e.code === 1 ? 'geen toestemming' : 'geen signaal'); },
   {enableHighAccuracy: true, maximumAge: 1000, timeout: 20000});
 }
