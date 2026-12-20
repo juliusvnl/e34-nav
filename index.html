@@ -267,20 +267,29 @@ async function loadMap() {
   const q = `[out:json][timeout:20];(way["highway"~"^(${roads})$"](${bboxStr(center, r)});` +
             (rb ? `way["building"](${bboxStr(center, rb)});` : '') +
             `way["natural"="water"](${bboxStr(center, r)}););out geom qt;`;
-  for (const url of OVERPASS) {
-    try {
-      const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 25000);
-      const res = await fetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(q), headers: {'Content-Type': 'application/x-www-form-urlencoded'}, signal: ctl.signal});
-      if (!res.ok) { clearTimeout(tm); throw new Error('HTTP ' + res.status); }
+  $('mapinfo').textContent = 'kaart ophalen…';
+  const t0 = Date.now();
+  const ctls = OVERPASS.map(() => new AbortController());
+  const tm = setTimeout(() => ctls.forEach(c => c.abort()), 30000);
+  try {
+    // alle servers tegelijk vragen, de snelste wint
+    const j = await Promise.any(OVERPASS.map(async (url, i) => {
+      const res = await fetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(q), headers: {'Content-Type': 'application/x-www-form-urlencoded'}, signal: ctls[i].signal});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
       const j = await res.json();
-      clearTimeout(tm);
       if (!j.elements) throw new Error('lege kaart');
-      osmCache = {center, r, elements: j.elements};
-      sendMapFromCache();
-      mapOrigin = {lat: center.lat, lon: center.lon, r};
-      break;
-    } catch (e) { log('Kaart ophalen mislukt (' + e.message + '), probeer opnieuw…'); }
+      return j;
+    }));
+    ctls.forEach(c => c.abort());
+    osmCache = {center, r, elements: j.elements};
+    mapOrigin = {lat: center.lat, lon: center.lon, r};
+    sendMapFromCache();
+    log(`Kaart opgehaald in ${((Date.now() - t0) / 1000).toFixed(1)} s.`);
+  } catch (e) {
+    $('mapinfo').textContent = 'kaart ophalen mislukt, probeer opnieuw…';
+    log('Kaart ophalen mislukt, probeer opnieuw…');
   }
+  clearTimeout(tm);
   mapLoading = false;
 }
 function sendMapFromCache() {
