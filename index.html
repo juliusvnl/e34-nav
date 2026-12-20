@@ -38,7 +38,7 @@ li:last-child button{border-bottom:0}
 li small{display:block;color:var(--dim);font-size:14px}
 #dest{margin-top:12px;color:var(--dim)}
 #dest b{color:var(--ink);font-weight:500}
-#log{color:var(--dim);font-size:14px;margin-top:18px;min-height:1.4em}
+#log{color:var(--or);font-size:15px;margin-top:10px;min-height:1.4em}
 .note{color:var(--dim);font-size:14px;margin-top:22px;border-top:1px solid var(--line);padding-top:12px}
 </style>
 </head>
@@ -52,6 +52,7 @@ li small{display:block;color:var(--dim);font-size:14px}
   <button id="btnConnect" class="primary">Verbind display</button>
   <button id="btnTest">Test</button>
 </div>
+<div id="log">Tik op Verbind display.</div>
 
 <section id="guide" aria-live="polite">
   <svg id="arrow" viewBox="0 0 72 72" aria-hidden="true"></svg>
@@ -73,7 +74,7 @@ li small{display:block;color:var(--dim);font-size:14px}
 <label>Recent</label>
 <ul id="recent"></ul>
 
-<div id="log"></div>
+<p class="note"><b>Lukt verbinden niet?</b> iPhone Instellingen &gt; Bluetooth &gt; E34 Display &gt; (i) &gt; Vergeet dit apparaat. Daarna hier opnieuw Verbind display en Koppel.</p>
 <p class="note">Laat deze pagina open tijdens het rijden; het scherm blijft aan. Routes en adressen: OpenStreetMap (OSRM, Photon).</p>
 
 <script>
@@ -94,13 +95,19 @@ async function connect() {
   try {
     const dev = await navigator.bluetooth.requestDevice({filters: [{services: [NAV_SERVICE]}]});
     dev.addEventListener('gattserverdisconnected', () => { chr = null; setConn(false); });
+    log('Verbinden met ' + (dev.name || 'display') + '…');
     const srv = await dev.gatt.connect();
-    const svc = await srv.getPrimaryService(NAV_SERVICE);
+    let svc = null;
+    for (let i = 1; i <= 4 && !svc; i++) {
+      log('Navigatiedienst zoeken (' + i + ')…');
+      try { svc = await srv.getPrimaryService(NAV_SERVICE); }
+      catch (e) { if (i === 4) throw e; await new Promise(r => setTimeout(r, 1500)); }
+    }
     chr = await svc.getCharacteristic(NAV_CHAR);
     setConn(true);
     lastSent = '';
     log('Display verbonden.');
-  } catch (e) { log('Verbinden mislukt: ' + e.message); }
+  } catch (e) { log('Verbinden mislukt: ' + e.message + ' (zie tip onderaan)'); }
 }
 function setConn(ok) {
   $('conn').textContent = ok ? 'display verbonden' : 'niet verbonden';
